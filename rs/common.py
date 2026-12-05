@@ -17,7 +17,7 @@ def load():
     return train, test, n_users, n_items
 
 
-def split(train, eval_users, mode="last", frac=0.2, seed=0):
+def split(train, eval_users, mode="last", frac=0.2, seed=0, frac_range=None):
     rng = np.random.default_rng(seed)
     df = train.sort_values(["userId", "time_idx"]).reset_index(drop=True)
     is_eval = df.userId.isin(set(eval_users)).to_numpy()
@@ -25,7 +25,8 @@ def split(train, eval_users, mode="last", frac=0.2, seed=0):
     sub_pos = np.flatnonzero(is_eval)
     for _, pos in df[is_eval].groupby("userId").indices.items():
         rows = sub_pos[pos]
-        n_hold = max(1, int(round(len(rows) * frac)))
+        f = frac if frac_range is None else rng.uniform(*frac_range)
+        n_hold = max(1, int(round(len(rows) * f)))
         if mode == "last":
             pick = rows[-n_hold:]
         elif mode == "random":
@@ -81,3 +82,35 @@ def write_submission(model, train, test, n_items, name):
     path = OUT / f"{name}.csv"
     pd.DataFrame({"id": test.id, "recommendations": [" ".join(map(str, r)) for r in recs]}).to_csv(path, index=False)
     return path
+
+
+def per_user_ndcg(recs, targets, k=K, full_idcg=False):
+    disc = 1.0 / np.log2(np.arange(2, k + 2))
+    out = np.full(len(recs), np.nan)
+    for n, (r, t) in enumerate(zip(recs, targets)):
+        if t:
+            out[n] = sum(disc[i] for i, it in enumerate(r[:k]) if it in t) / disc[: k if full_idcg else min(len(t), k)].sum()
+    return out
+
+
+class Bench:
+    def __init__(self, train, test, n_items, frac_range=None):
+        self.users, self.n_items = test.userId.to_numpy(), n_items
+        fit_a, val_a = split(train, self.users, mode="last", seed=1, frac_range=frac_range)
+        fit_b, val_b = split(fit_a, self.users, mode="last", seed=2, frac_range=frac_range)
+        self.windows = {"A": (fit_a, val_a), "B": (fit_b, val_b)}
+        self.excl, self.targets = {}, {}
+        for w, (f, v) in self.windows.items():
+            self.excl[w] = seen_mask(f, self.users, n_items)
+            tgt = v.groupby("userId").movieId.apply(set)
+            self.targets[w] = [tgt.get(u, set()) for u in self.users]
+
+    def run(self, factory):
+        return {w: per_user_ndcg(topk(factory().fit(f).score(self.users), self.excl[w]), self.targets[w])
+                for w, (f, _) in self.windows.items()}
+
+    @staticmethod
+    def paired(a, b):
+        d = a - b
+        d = d[~np.isnan(d)]
+        return d.mean(), d.std(ddof=1) / np.sqrt(len(d))

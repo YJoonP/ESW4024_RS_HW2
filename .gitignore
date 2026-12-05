@@ -7,3 +7,7 @@ logs/
 *.zip
 *.docx
 *leaderboard*.csv
+cache/
+*.bak*
+*.orig16
+exp/bak_*.py
